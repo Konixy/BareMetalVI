@@ -274,6 +274,8 @@ pub fn before_title() {
         shaders = compute.len(),
         made = p.made,
         failed = p.failed,
+        skipped = p.skipped,
+        unfinished = p.unfinished,
         conversions_hit = p.conversions_hit,
         conversions_miss = p.conversions_miss,
         archive_hit = p.archive_hit,

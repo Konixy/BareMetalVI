@@ -316,6 +316,20 @@ fn refuse_over_limit_mesh() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MESH_OVER_LIMIT").as_deref() != Ok("1"))
 }
 
+/// What one round of [`Title::prepare_compute_round`] did: the shaders still compiling, and how
+/// many were made, failed and skipped. `made + failed + skipped + left == the shaders the round
+/// was given`, which the warm-up line (`baremetal::warm`) reports.
+pub struct PrepareComputeRound<'a> {
+    /// Still compiling: the round after this one takes them.
+    pub left: Vec<&'a (String, HostShader)>,
+    /// Made into the library this round.
+    pub made: usize,
+    /// Metal refused the pipeline (a compile error, not a shader the host cannot run).
+    pub failed: usize,
+    /// Not made: already in the library, or not a compute program the host can run.
+    pub skipped: usize,
+}
+
 /// Counts of what the shader path did, and why it refused what it did.
 #[derive(Default, Debug, Clone)]
 pub struct ShaderStats {
@@ -435,12 +449,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// One round of making the compute pipelines of `shaders` (name, translation) before the title
     /// runs (`glue::prepare_compute`), into the library [`Self::compute_pipe`] looks in. The first
     /// round starts every compile on the `pipeline-compile` threads; later rounds pick up those
-    /// done. Returns the ones still compiling, and how many were made and how many failed. Quiet:
-    /// what the title never uses is not counted or logged as its own work, and a shader the host
+    /// done. Returns the ones still compiling, and how many were made, how many failed and how
+    /// many were skipped (already made, or not a compute program the host can run). Quiet: what
+    /// the title never uses is not counted or logged as its own work, and a shader the host
     /// refuses is left for the title's use to refuse (and count) as before.
-    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
+    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> PrepareComputeRound<'a> {
         let (mut made, mut failed) = (0, 0);
-        let left = shaders
+        let asked = shaders.len();
+        let left: Vec<&'a (String, HostShader)> = shaders
             .into_iter()
             .filter(|(name, shader)| {
                 let key = *blake3::hash(&shader.dxil).as_bytes();
@@ -467,7 +483,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
             })
             .collect();
-        (left, made, failed)
+        // What neither made nor failed: already in the library, or not a compute program the host
+        // can run (no thread counts, or unsupported). Counted so the warm-up line adds up.
+        let skipped = asked - left.len() - made - failed;
+        PrepareComputeRound { left, made, failed, skipped }
     }
 
     /// The render pipeline of a translated vertex/mesh producer, pixel shader and graphics state.

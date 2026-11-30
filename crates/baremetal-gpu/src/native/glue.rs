@@ -3502,6 +3502,11 @@ pub fn shader_stats() -> Option<super::shaders::ShaderStats> {
 pub struct PreparedCompute {
     pub made: usize,
     pub failed: usize,
+    /// Not made: already in the library, or not a compute program the host can run. Counted so
+    /// `made + failed + skipped + not made in time` adds up to the shaders asked for.
+    pub skipped: usize,
+    /// Asked for, and still compiling when the last round gave up (the title's use makes them).
+    pub unfinished: usize,
     pub conversions_hit: u64,
     pub conversions_miss: u64,
     pub archive_hit: u64,
@@ -3520,10 +3525,11 @@ pub fn prepare_compute(
 ) -> PreparedCompute {
     let (conv_h0, conv_m0) = baremetal_metal::disk::counts();
     let (arch_h0, arch_m0) = baremetal_metal::archive_counts();
-    let (mut left, mut made, mut failed): (Vec<_>, _, _) = (shaders.iter().collect(), 0, 0);
+    let (mut left, mut made, mut failed, mut skipped): (Vec<_>, _, _, _) = (shaders.iter().collect(), 0, 0, 0);
     while !left.is_empty() {
-        let Some((still, m, f)) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
-        (left, made, failed) = (still, made + m, failed + f);
+        let Some(round) = with_title(|t| t.prepare_compute_round(std::mem::take(&mut left))) else { break };
+        (left, made, failed) = (round.left, made + round.made, failed + round.failed);
+        skipped += round.skipped;
         done.store(shaders.len() - left.len(), Ordering::Relaxed);
         if !left.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -3534,6 +3540,8 @@ pub fn prepare_compute(
     PreparedCompute {
         made,
         failed,
+        skipped,
+        unfinished: left.len(),
         conversions_hit: conv_h1.saturating_sub(conv_h0),
         conversions_miss: conv_m1.saturating_sub(conv_m0),
         archive_hit: arch_h1.saturating_sub(arch_h0),

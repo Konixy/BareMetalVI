@@ -93,6 +93,10 @@ function kvnum(s, k,   p) {
   if (line ~ /compute pipelines made before the title; starting it/) {
     w_cp_seen = 1
     w_sh = kvnum(line, "shaders"); w_made = kvnum(line, "made"); w_fail = kvnum(line, "failed")
+    # Only logs from after the round counts were added have these (PrepareComputeRound): where the
+    # shaders that were neither made nor failed went, and any still compiling at the end.
+    w_skip = (line ~ / skipped=[0-9]+/) ? kvnum(line, "skipped") : -1
+    w_unfin = (line ~ / unfinished=[0-9]+/) ? kvnum(line, "unfinished") : -1
     w_cp_s = kvnum(line, "secs"); w_tot_s = kvnum(line, "total_secs")
     if (line ~ / conversions_hit=[0-9]+/) {
       w_has_cache = 1
@@ -191,7 +195,9 @@ function kvnum(s, k,   p) {
   if (line ~ /render client released frames in the last second/) nmix++
   if (line ~ /audio DSP connected/) ndsp++
   if (line ~ /audio DSP stream activated/) ndstream++
-  if (line ~ /[Ww]atchdog|[Kk]illed|[Tt]erminated|timed out|time limit/ && line !~ /BacktraceBreakpad|GPU Timeout|dstorage|command buffer failed/) {
+  # An ending, not the patch lines `native_run` prints while loading the image ("hang watchdog off
+  # at +0x2215bdc"): those name the watchdog, and four of them would fill this section at t=0.
+  if (line ~ /[Ww]atchdog|[Kk]illed|[Tt]erminated|timed out|time limit/ && line !~ /BacktraceBreakpad|GPU Timeout|dstorage|command buffer failed|^hang watchdog +(off|left on)/) {
     if (++nend <= 3) endl[nend] = substr(line, 1, 160)
   }
   # Lines only the --compare table reads (run-native.sh writes the "# " ones).
@@ -282,8 +288,16 @@ END {
     if (w_tr_seen) printf "  translate before title: %ds (%d containers: %d cached, %d translated, %d refused, %d damaged)\n", w_tr_s, w_cont, w_cached, w_tr, w_ref, w_dmg
     if (w_has_cached_refused) printf "  cached shader results:  %d translated, %d refused\n", w_cached - w_cached_refused, w_cached_refused
     if (w_cp_seen) {
-      if (w_has_cache) printf "  compute before title:   %ds (%d shaders: %d made, %d failed; conversions %d hit / %d miss, archive %d hit / %d miss)\n", w_cp_s, w_sh, w_made, w_fail, w_ch, w_cm, w_ah, w_am
-      else printf "  compute before title:   %ds (%d shaders: %d made, %d failed)\n", w_cp_s, w_sh, w_made, w_fail
+      # The counts add up to the shaders asked for: made, failed, skipped (already made or not a
+      # compute program the host can run) and still compiling. Before the skipped count, a line
+      # read "1010 shaders: 1002 made, 0 failed" with nothing saying where the other 8 went.
+      acc = sprintf("%d made, %d failed", w_made, w_fail)
+      if (w_skip >= 0) acc = acc sprintf(", %d skipped", w_skip)
+      if (w_unfin > 0) acc = acc sprintf(", %d unfinished", w_unfin)
+      if (w_has_cache) printf "  compute before title:   %ds (%d shaders: %s; conversions %d hit / %d miss, archive %d hit / %d miss)\n", w_cp_s, w_sh, acc, w_ch, w_cm, w_ah, w_am
+      else printf "  compute before title:   %ds (%d shaders: %s)\n", w_cp_s, w_sh, acc
+      if (w_skip >= 0 && w_made + w_fail + w_skip + (w_unfin > 0 ? w_unfin : 0) != w_sh)
+        printf "  (the counts do not add up to %d shaders)\n", w_sh
       printf "  warm-up total:          %ds\n", w_tot_s
     }
     if (n >= 1) printf "  first frame counter:    +%.1fs (frame %d)\n", ft[fr[1]] - t0, fr[1]
@@ -477,6 +491,7 @@ self_test() {
   esc=$(printf '\033')
   sed "s/@ESC@/${esc}/g" > "$f" <<'LOG'
 # fake header
+hang watchdog  off at +0x2215bdc
 @ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: shaders translated before the title containers=21544 cached=12607 translated=8552 refused=385 damaged=0 secs=180
 @ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: compute pipelines made before the title; starting it shaders=871 made=864 failed=7 conversions_hit=800 conversions_miss=64 archive_hit=790 archive_miss=74 secs=131 total_secs=311
 @ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal_gpu::native::glue: native draws so far frame=64 recorded=1
@@ -521,6 +536,13 @@ LOG
 LOG2
   warm_out=$(summarise "$f2")
   cmp=$(compare "$f" "$f2")
+  # The warm-up counts add up now: made + failed + skipped + unfinished == shaders (the line
+  # used to say "1010 shaders: 1002 made, 0 failed" and leave 8 unaccounted for).
+  sed "s/@ESC@/${esc}/g" > "$f2" <<'LOG3'
+# fake header
+@ESC@[2m2026-01-01T00:00:00.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m baremetal::warm: compute pipelines made before the title; starting it shaders=1010 made=1002 failed=0 skipped=8 unfinished=0 conversions_hit=1001 conversions_miss=1 archive_hit=1001 archive_miss=1 secs=3 total_secs=4
+LOG3
+  acc_out=$(summarise "$f2")
   rm -f "$f" "$f2"
   chk() { printf '%s\n' "$out" | grep -q -- "$1" || { echo "self-test FAIL: missing '$1'"; ok=0; }; }
   chk 'translate before title: 180s (21544 containers: 12607 cached, 8552 translated, 385 refused, 0 damaged)'
@@ -555,6 +577,11 @@ LOG2
   chk '       2  table-view compute bb slot=1 class=entry$'
   chk 'busy with other work: 1 lines'
   chk 't=+8.0s frame~128 other_cores=12.2 host_busy_pct=81'
+  # The patch lines that name the watchdog while the image loads are not how the run ended: the
+  # fixture has one, and "how it ended" lists the fault and the fatal signal, not it.
+  printf '%s\n' "$out" | grep -q '^  hang watchdog' && { echo "self-test FAIL: a watchdog patch line reported as the ending"; ok=0; }
+  printf '%s\n' "$acc_out" | grep -q 'compute before title:   3s (1010 shaders: 1002 made, 0 failed, 8 skipped;' || { echo "self-test FAIL: warm-up counts with skipped"; ok=0; }
+  printf '%s\n' "$acc_out" | grep -q 'counts do not add up' && { echo "self-test FAIL: warm-up counts that add up reported short"; ok=0; }
   [ "$ok" = 1 ] && echo "self-test ok" || { printf '%s\n' "$out"; exit 1; }
 }
 

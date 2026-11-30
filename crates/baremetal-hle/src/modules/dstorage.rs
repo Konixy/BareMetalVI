@@ -255,10 +255,13 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let entries: Box<[AtomicI32]> = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let polls: Box<[std::sync::atomic::AtomicU64]> = (0..capacity)
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray { entries, polls },
     );
     put(out, array)
 }
@@ -385,6 +388,15 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// Polls of each entry while it is pending (`is_complete`), for the stuck-request warning.
+    polls: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl StatusArray {
+    /// The poll count of entry `index`, for the warning about an entry still pending.
+    fn polls(&self, index: u32) -> &std::sync::atomic::AtomicU64 {
+        &self.polls[index as usize]
+    }
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -404,9 +416,14 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let pending = status_result(this, index) == E_PENDING;
     if pending {
-        // Debugging: a request polled this long is stuck; say where its queue's requests are.
-        static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = POLLS.fetch_add(1, Ordering::Relaxed) + 1;
+        // Debugging: an entry polled this long is stuck; say where its queue's requests are. The
+        // count is the entry's own: the title polls a status array in a loop with `Sleep(1)`, and
+        // a world frame hands it thousands of pending entries a second (one counter over every
+        // entry logged 176 lines about one array in 40 s, 236 KB of log).
+        // SAFETY: an array we created and the title still holds; `polls` has one entry per one of
+        // `entries` (both are made with the array's capacity).
+        let polls = unsafe { &*this }.state.polls(index);
+        let n = polls.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_multiple_of(5000) {
             log_pending(this, index, n);
         }
@@ -415,6 +432,10 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
 }
 
 /// Logs the state of every lane (the scheduler's queue) for a status entry still pending.
+///
+/// An entry whose queue is still reading is not stuck, only behind: a world frame enqueues tens of
+/// thousands of reads and a status array polling for its turn is expected to wait. Only a queue
+/// with nothing running is worth a warning, and it names the reads it is waiting on.
 #[inline(never)]
 fn log_pending(this: Array, index: u32, polls: u64) {
     let Some(s) = scheduler() else { return };
@@ -437,7 +458,11 @@ fn log_pending(this: Array, index: u32, polls: u64) {
         })
         .collect();
     let running = running_reads(&lanes);
-    tracing::warn!(array = ?this, index, polls, staged = lanes.staged, ?state, ?running, "dstorage: a status entry is still pending");
+    if !lanes.lanes.is_empty() && lanes.lanes.values().all(|l| l.running.is_empty()) {
+        tracing::warn!(array = ?this, index, polls, staged = lanes.staged, ?state, ?running, "dstorage: a status entry is still pending with nothing running: the waiting reads are stuck");
+    } else {
+        tracing::debug!(array = ?this, index, polls, staged = lanes.staged, ?state, ?running, "dstorage: a status entry is still pending behind running reads");
+    }
 }
 
 /// The reads running longest (at most 8), oldest first: for how long, on which worker, and what
@@ -887,6 +912,9 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
+            // The entry's poll count starts again with its next request: the count is about one
+            // wait, not about the slot.
+            status.array_polls().store(0, Ordering::Relaxed);
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
@@ -988,6 +1016,12 @@ impl Status {
     fn entry(&self) -> &AtomicI32 {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
+    }
+
+    /// The poll count of this entry ([`log_pending`]), cleared when the entry is written.
+    fn array_polls(&self) -> &std::sync::atomic::AtomicU64 {
+        // SAFETY: as for `entry`.
+        unsafe { &*self.array }.state.polls(self.index)
     }
 }
 
@@ -1734,6 +1768,37 @@ mod tests {
         assert_eq!(result(array, 1), S_OK);
         assert_eq!(buffers[2], contents[100..116]);
         assert_eq!(buffers[3], contents[..16]);
+    }
+
+    /// The stuck-request warning counts the polls of its own entry, not of every entry in the
+    /// process: the title hands the scheduler tens of thousands of requests a frame, and one
+    /// counter over all of them warned about a single array 176 times in 40 s of a world run
+    /// (236 KB of log). An entry whose count is cleared when it is written starts again with the
+    /// next request behind it.
+    #[test]
+    fn the_poll_count_of_a_pending_entry_is_its_own() {
+        let (_dir, file) = file_with(&pattern(4096));
+        let (queue, array) = (new_queue(0), status_array(2));
+        let mut out = [0u8; 16];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 16, file, 0, 16));
+        enqueue_status(queue, array, 0);
+        let this = array.cast::<Instance<StatusArray>>();
+        // SAFETY: an array this test made and holds.
+        let polls = |index: u32| unsafe { &*this }.state.polls(index).load(Ordering::Relaxed);
+        // Poll entry 1 (behind no request: it is written at once) and entry 0 while it waits.
+        for _ in 0..4 {
+            is_complete(this, 1);
+        }
+        assert_eq!(polls(1), 0, "an entry that is not pending is not counted");
+        for _ in 0..4 {
+            is_complete(this, 0);
+        }
+        assert_eq!(polls(0), 4, "the entry's own polls are counted");
+        assert_eq!(polls(1), 0, "another entry's polls are not");
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(polls(0), 0, "written: the count starts again for its next request");
+        void(queue, 0x40);
     }
 
     #[test]

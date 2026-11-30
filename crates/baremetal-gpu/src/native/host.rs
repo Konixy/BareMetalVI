@@ -1292,7 +1292,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !stale.is_empty() {
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n <= 64 || n.is_power_of_two() {
+            // The world remaps some range before nearly every submission, so this is routine and
+            // the first 16 lines are enough to see it working; the rest is one line every 1024
+            // (66 lines were 40% of an INFO-level world log).
+            if n <= 16 || n.is_multiple_of(1024) {
                 tracing::info!(
                     remapped = stale.len(),
                     entries = again,
@@ -5189,7 +5192,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let resident = Timer::new(Metric::Resident);
         if let Err(e) = self.backend.make_resident(queue, &buffers) {
-            tracing::warn!(error = %e, "pool buffers were not made resident");
+            // A stop empties the residency sets, and the title's last work keeps arriving while
+            // the process exits: that is the stop, not a failure to make the buffers resident.
+            if e.contains("residency has stopped") {
+                tracing::debug!(error = %e, "pool buffers were not made resident: the GPU is stopping");
+            } else {
+                tracing::warn!(error = %e, "pool buffers were not made resident");
+            }
         }
         #[cfg(target_os = "macos")]
         drop(resident);

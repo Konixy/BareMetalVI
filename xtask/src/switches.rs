@@ -62,6 +62,11 @@ const NOT_SWITCHES: &[(&str, &str)] = &[
         "BAREMETAL_TEST_ENV_5E2B",
         "a variable the Win32 environment test sets and reads",
     ),
+    (
+        "BAREMETAL_PIPELINE_TIMEOUT_S",
+        "retired with the native port's mesh_pipeline_state timeout (docs/upstream-integrations.md); \
+         README says so and names it only to warn that setting it changes nothing",
+    ),
 ];
 
 /// `cargo xtask switches`: writes `docs/switches.md`.

@@ -111,8 +111,12 @@ A window opens. The script presses Enter for you to get past the start screen. T
 **3. Run into the lit world.** These are the switches today's best picture was taken with:
 
 ```bash
-BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool BAREMETAL_PIPELINE_TIMEOUT_S=15 tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
+BAREMETAL_CONSOLE_PIPELINES=0 BAREMETAL_METAL_RESIDENCY_SETS=1 BAREMETAL_TEXTURE_DROP_TOP_MIP=1 BAREMETAL_OUTPUT=1280x720 BAREMETAL_UPSCALER=6 BAREMETAL_STEP_OVER=pool tools/macos/run-native.sh --console series-s --seconds 480 /path/to/your/title/folder
 ```
+
+(`BAREMETAL_PIPELINE_TIMEOUT_S` used to be in this line. It is not a switch any more: the host
+budgets a frame's new pipelines itself (`FIRST_BIND_BUDGET`, `glue::compile_wait`), and setting
+the old name changes nothing.)
 
 Expect a black or slow window for the first minutes while shaders compile. The world appears after about 4 minutes.
 
